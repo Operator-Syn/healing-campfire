@@ -1,0 +1,30 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "Campfire Auras",
+    "description": "Nearest extinguished campfire grants Strength. Nearest lit grants Regen. (Survival only).",
+    "uuid": "16537d19-a6c2-4725-8652-8199e449661a",
+    "version": [1, 0, 0],
+    "min_engine_version": [1, 21, 132]
+  },
+  "modules": [
+    {
+      "type": "data",
+      "uuid": "398327ed-538c-41c8-ba0a-5b1b8f30b8ca",
+      "version": [1, 0, 0]
+    },
+    {
+      "type": "script",
+      "language": "javascript",
+      "uuid": "c6c730d6-91c1-41b3-a433-52a64e62ef3d",
+      "version": [1, 0, 0],
+      "entry": "scripts/main.js"
+    }
+  ],
+  "dependencies": [
+    {
+      "module_name": "@minecraft/server",
+      "version": "2.4.0"
+    }
+  ]
+}
