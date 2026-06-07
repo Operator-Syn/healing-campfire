@@ -4,10 +4,6 @@ import { ItemComponentTypes } from "@minecraft/server";
 import { EFFECTS, EFFECT_ALIASES } from "./config.js";
 import { normalizeEffectId } from "./util.js";
 
-/**
- * Accept normal + dyed bundles.
- * e.g. bundle, black_bundle, blue_bundle, etc.
- */
 export function isAnyBundle(item) {
   const typeId = String(item?.typeId ?? "");
   if (!typeId) return false;
@@ -16,14 +12,9 @@ export function isAnyBundle(item) {
   return tail === "bundle" || tail.endsWith("_bundle");
 }
 
-/**
- * Find a container on the bundle item.
- * Works for dyed bundles if they expose a container component.
- */
 export function getBundleContainer(bundleStack) {
   if (!bundleStack) return null;
 
-  // 1) Known fast paths
   try {
     const c1 = bundleStack.getComponent?.(ItemComponentTypes.Inventory)?.container;
     if (c1) return c1;
@@ -34,7 +25,6 @@ export function getBundleContainer(bundleStack) {
     if (c2) return c2;
   } catch {}
 
-  // 2) Generic fallback: scan component ids for something with .container
   try {
     const ids = bundleStack.getComponentIds?.();
     if (Array.isArray(ids)) {
@@ -48,7 +38,6 @@ export function getBundleContainer(bundleStack) {
     }
   } catch {}
 
-  // 3) Last resort: scan getComponents() (this was the stability difference)
   try {
     const comps = bundleStack.getComponents?.();
     if (Array.isArray(comps)) {
@@ -70,7 +59,6 @@ export function potionToEffect(stack) {
     if (!raw) return null;
 
     const norm = normalizeEffectId(raw);
-
     if (EFFECTS[norm]) return norm;
 
     const aliased = EFFECT_ALIASES[norm];
@@ -83,7 +71,7 @@ export function potionToEffect(stack) {
 }
 
 /**
- * Bundles contain at most ONE potion
+ * Your bundle design: at most ONE potion type inside each bundle (scanner takes first found).
  */
 export function readBundleSingleEffect(bundleStack) {
   const cont = getBundleContainer(bundleStack);

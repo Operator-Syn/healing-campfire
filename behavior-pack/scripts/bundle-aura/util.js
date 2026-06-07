@@ -11,11 +11,6 @@ export function isSurvival(p) {
   try { return p.getGameMode() === GameMode.Survival; } catch { return false; }
 }
 
-export function dist2(a, b) {
-  const dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-  return dx*dx + dy*dy + dz*dz;
-}
-
 export function normalizeEffectId(rawId) {
   let s = String(rawId ?? "");
   s = s.includes(":") ? s.split(":").pop() : s;
@@ -43,4 +38,35 @@ export function getPlayerInvContainer(player) {
   try {
     return player.getComponent("minecraft:inventory")?.container ?? null;
   } catch { return null; }
+}
+
+/**
+ * Option A: hostile mobs are "monster" type_family.
+ */
+export function isMonster(entity) {
+  try {
+    const fam = entity.getComponent("minecraft:type_family")?.families;
+    return Array.isArray(fam) && fam.includes("monster");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Symmetric PvP enemy rule:
+ * - Two players are enemies only if BOTH have tag "pvp".
+ */
+export function isEnemyPlayer(source, target) {
+  try {
+    if (!source || !target) return false;
+    if (source.typeId !== "minecraft:player") return false;
+    if (target.typeId !== "minecraft:player") return false;
+    if (source.id === target.id) return false;
+
+    const a = source.hasTag?.("pvp") === true;
+    const b = target.hasTag?.("pvp") === true;
+    return a && b;
+  } catch {
+    return false;
+  }
 }

@@ -1,14 +1,14 @@
 // bundle-aura/main-bundle-aura.js
-// Trigger: Sneak + Double Swing (air included if playerSwingStart exists)
-// Prime requires a potion in held bundle, but Pause/Resume do NOT.
+// Trigger: Sneak + Double Swing (or Sneak + Double Use fallback)
+// Dual-channel: at most ONE BUFF and ONE DEBUFF active at a time.
 
 import { world, system } from "@minecraft/server";
-import { CONFIG, EFFECTS, UX, msg } from "./config.js";
+import { CONFIG, EFFECTS, UX, msg, BUFF_EFFECTS, DEBUFF_EFFECTS, DEBUG } from "./config.js";
 import { tell, isSurvival, getSelectedItem, setSelectedItem } from "./util.js";
 import { isAnyBundle, readBundleSingleEffect, consumeOnePotionFromBundle } from "./bundle.js";
-import { applyAuraFromCachedEffect, cleanupExpiredTags, refillFromInventoryScan } from "./aura.js";
+import { applyAuraFromCachedEffects, cleanupExpiredTags, refillFromInventoryScanDual } from "./aura.js";
 
-const DOUBLE_SWING_WINDOW_TICKS = 10;
+const DOUBLE_WINDOW_TICKS = 10;
 
 const state = new Map();
 
@@ -18,12 +18,17 @@ function getOrInitPlayerState(player) {
     st = {
       on: false,
       cooldownUntil: 0,
-      fuelLeft: 0,
-      activeEffect: null,
+
+      buffFuelLeft: 0,
+      buffEffect: null,
+
+      debuffFuelLeft: 0,
+      debuffEffect: null,
+
       tagExpireTick: new Map(),
 
-      lastSwingTick: -999999,
-      swingCount: 0,
+      lastInputTick: -999999,
+      inputCount: 0,
 
       pendingToggle: false,
       pendingToggleTick: -1,
@@ -33,39 +38,40 @@ function getOrInitPlayerState(player) {
   return st;
 }
 
-// ---------- Tick counter ----------
+function isLocked(st) {
+  return (
+    (st.buffEffect && st.buffFuelLeft > 0) ||
+    (st.debuffEffect && st.debuffFuelLeft > 0)
+  );
+}
+
 let tickCounter = 0;
 system.runInterval(() => { tickCounter++; }, 1);
 
-// ---------- Swing gate ----------
-function handleAttackSwing(player) {
+function queueToggleIfValid(player) {
   if (!player || player.typeId !== "minecraft:player") return;
   if (!isSurvival(player)) return;
 
   const st = getOrInitPlayerState(player);
   if (tickCounter < st.cooldownUntil) return;
 
-  // Must be sneaking
   let sneaking = false;
   try { sneaking = player.isSneaking === true; } catch {}
   if (!sneaking) return;
 
-  // Optional: prevent swim-down accidental toggles
   try { if (player.isSwimming) return; } catch {}
 
-  // Must be holding a bundle (potion not required for pause/resume)
   const held = getSelectedItem(player);
   if (!held || !isAnyBundle(held)) return;
 
-  // Double-swing count
-  const dt = tickCounter - st.lastSwingTick;
-  if (dt <= DOUBLE_SWING_WINDOW_TICKS) st.swingCount += 1;
-  else st.swingCount = 1;
+  const dt = tickCounter - st.lastInputTick;
+  if (dt <= DOUBLE_WINDOW_TICKS) st.inputCount += 1;
+  else st.inputCount = 1;
 
-  st.lastSwingTick = tickCounter;
+  st.lastInputTick = tickCounter;
 
-  if (st.swingCount >= 2) {
-    st.swingCount = 0;
+  if (st.inputCount >= 2) {
+    st.inputCount = 0;
     st.pendingToggle = true;
     st.pendingToggleTick = tickCounter;
   }
@@ -73,21 +79,31 @@ function handleAttackSwing(player) {
 
 const hasPlayerSwingStart = !!world.afterEvents?.playerSwingStart;
 
-if (hasPlayerSwingStart) {
-  world.afterEvents.playerSwingStart.subscribe((ev) => {
-    try { handleAttackSwing(ev.player); } catch {}
-  });
-} else {
-  // Fallback (no air): only counts actual hits
-  world.afterEvents.entityHitEntity.subscribe((ev) => {
-    try { handleAttackSwing(ev.damagingEntity); } catch {}
-  });
-  world.afterEvents.entityHitBlock.subscribe((ev) => {
-    try { handleAttackSwing(ev.damagingEntity); } catch {}
+if (DEBUG) {
+  system.run(() => {
+    try {
+      world.sendMessage(
+        msg("info", `BundleAura debug ON. Trigger: ${hasPlayerSwingStart ? "Sneak+DoubleSwing" : "Sneak+Hit"} + Sneak+DoubleUse fallback.`)
+      );
+    } catch {}
   });
 }
 
-// ---------- Toggle / prime ----------
+// Primary: swing if supported
+if (hasPlayerSwingStart) {
+  world.afterEvents.playerSwingStart.subscribe((ev) => {
+    try { queueToggleIfValid(ev.player); } catch {}
+  });
+} else {
+  // Fallback (not preemptive): hit events
+  world.afterEvents.entityHitEntity.subscribe((ev) => {
+    try { queueToggleIfValid(ev.damagingEntity); } catch {}
+  });
+  world.afterEvents.entityHitBlock.subscribe((ev) => {
+    try { queueToggleIfValid(ev.damagingEntity); } catch {}
+  });
+}
+
 function executeToggleFromHeld(player, nowTick) {
   const st = getOrInitPlayerState(player);
   if (nowTick < st.cooldownUntil) return;
@@ -95,48 +111,62 @@ function executeToggleFromHeld(player, nowTick) {
   const held = getSelectedItem(player);
   if (!held || !isAnyBundle(held)) return;
 
-  const locked = !!st.activeEffect && st.fuelLeft > 0;
+  const locked = isLocked(st);
 
-  // If aura is ON, always allow pause (no potion needed)
+  // If ON: pause
   if (st.on) {
     st.on = false;
-    tell(player, msg("info", `Paused: ${UX.effect(st.activeEffect)} (${UX.secs(st.fuelLeft)} left).`));
+
+    const parts = [];
+    if (st.buffEffect && st.buffFuelLeft > 0) parts.push(`BUFF ${UX.effect(st.buffEffect)} (${UX.secs(st.buffFuelLeft)} left)`);
+    if (st.debuffEffect && st.debuffFuelLeft > 0) parts.push(`DEBUFF ${UX.effect(st.debuffEffect)} (${UX.secs(st.debuffFuelLeft)} left)`);
+
+    tell(player, msg("info", parts.length ? `Paused: ${parts.join(" • ")}.` : "Paused."));
     st.cooldownUntil = nowTick + CONFIG.TOGGLE_COOLDOWN_TICKS;
     return;
   }
 
-  // Aura is OFF:
-  // If locked, resume without consuming (no potion needed)
+  // If OFF but locked: resume without consuming
   if (locked) {
-    // If holding a bundle with a different effect, inform locked state
-    const heldEff = readBundleSingleEffect(held);
-    if (heldEff && heldEff !== st.activeEffect) {
-      st.on = true;
-      tell(player, msg("warn", `Locked to ${UX.effect(st.activeEffect)} (${UX.secs(st.fuelLeft)} left).`));
-    } else {
-      st.on = true;
-      tell(player, msg("ok", `Resumed: ${UX.effect(st.activeEffect)} (${UX.secs(st.fuelLeft)} left).`));
-    }
+    st.on = true;
+    tell(player, msg("ok", "Resumed."));
     st.cooldownUntil = nowTick + CONFIG.TOGGLE_COOLDOWN_TICKS;
     return;
   }
 
-  // Not locked: we must PRIME from held bundle (potion required)
+  // Not locked: prime from held bundle (consume one potion)
   const heldEff = readBundleSingleEffect(held);
-  if (heldEff && consumeOnePotionFromBundle(held, heldEff)) {
-    setSelectedItem(player, held);
-    st.activeEffect = heldEff;
-    st.fuelLeft = EFFECTS[heldEff]?.fuel ?? 60;
-    st.on = true;
-    tell(player, msg("ok", `ON: ${UX.effect(heldEff)} (${UX.secs(st.fuelLeft)}).`));
-  } else {
+  const isBuff = heldEff && BUFF_EFFECTS.has(heldEff);
+  const isDebuff = heldEff && DEBUFF_EFFECTS.has(heldEff);
+
+  if (!heldEff || (!isBuff && !isDebuff)) {
     tell(player, msg("bad", "That bundle has no valid potion."));
+    st.cooldownUntil = nowTick + CONFIG.TOGGLE_COOLDOWN_TICKS;
+    return;
   }
 
+  if (!consumeOnePotionFromBundle(held, heldEff)) {
+    tell(player, msg("bad", "That bundle has no valid potion."));
+    st.cooldownUntil = nowTick + CONFIG.TOGGLE_COOLDOWN_TICKS;
+    return;
+  }
+
+  setSelectedItem(player, held);
+
+  if (isBuff) {
+    st.buffEffect = heldEff;
+    st.buffFuelLeft = EFFECTS[heldEff]?.fuel ?? 60;
+    tell(player, msg("ok", `ON: BUFF ${UX.effect(heldEff)} (${UX.secs(st.buffFuelLeft)}).`));
+  } else {
+    st.debuffEffect = heldEff;
+    st.debuffFuelLeft = EFFECTS[heldEff]?.fuel ?? 60;
+    tell(player, msg("ok", `ON: DEBUFF ${UX.effect(heldEff)} (${UX.secs(st.debuffFuelLeft)}).`));
+  }
+
+  st.on = true;
   st.cooldownUntil = nowTick + CONFIG.TOGGLE_COOLDOWN_TICKS;
 }
 
-// ---------- Main tick ----------
 function tickBundleAuraForPlayer(player, nowTick) {
   if (!isSurvival(player)) return;
 
@@ -151,24 +181,37 @@ function tickBundleAuraForPlayer(player, nowTick) {
   cleanupExpiredTags(player, nowTick, st);
   if (!st.on) return;
 
-  if (!st.activeEffect) {
-    if (!refillFromInventoryScan(player, st)) {
+  const hasBuff = st.buffEffect && st.buffFuelLeft > 0;
+  const hasDebuff = st.debuffEffect && st.debuffFuelLeft > 0;
+
+  if (!hasBuff && !hasDebuff) {
+    if (!refillFromInventoryScanDual(player, st)) {
       tell(player, msg("bad", "No bundles with valid potions found. Aura OFF."));
       st.on = false;
+      st.buffEffect = null;
+      st.debuffEffect = null;
     }
     return;
   }
 
-  if (st.fuelLeft > 0) {
-    st.fuelLeft -= 1;
-    applyAuraFromCachedEffect(player, nowTick, st, () => world.getPlayers(), getOrInitPlayerState);
-    return;
-  }
+  if (st.buffFuelLeft > 0) st.buffFuelLeft -= 1;
+  if (st.debuffFuelLeft > 0) st.debuffFuelLeft -= 1;
 
-  if (!refillFromInventoryScan(player, st)) {
+  // Apply aura: buffs to players, debuffs to enemy players + monster mobs.
+  applyAuraFromCachedEffects(player, nowTick, st, getOrInitPlayerState);
+
+  const needs = (!st.buffEffect || st.buffFuelLeft <= 0) || (!st.debuffEffect || st.debuffFuelLeft <= 0);
+  if (needs) refillFromInventoryScanDual(player, st);
+
+  const stillHas =
+    (st.buffEffect && st.buffFuelLeft > 0) ||
+    (st.debuffEffect && st.debuffFuelLeft > 0);
+
+  if (!stillHas) {
     tell(player, msg("bad", "Out of potions. Aura OFF."));
     st.on = false;
-    st.activeEffect = null;
+    st.buffEffect = null;
+    st.debuffEffect = null;
   }
 }
 
